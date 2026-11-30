@@ -1,8 +1,10 @@
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
-
+from datetime import date
 from app.models.quote.quote import Quote
+from decimal import Decimal
+
 
 from app.services.position.position_registry_service import (
     issue_positions_for_quote,
@@ -16,13 +18,32 @@ class DuplicateQuoteError(Exception):
     pass
 
 
+
+
 def create_quote(
     db: Session,
     quote_number: str,
     customer_name: str | None = None,
+    delivery_lead: str | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    year: int = 2026,
+    budget: Decimal | None = None,
+    *,
+    rate_card_year: int,
 ):
     quote_number = quote_number.strip()
     customer_name = customer_name.strip() if customer_name else None
+    delivery_lead = delivery_lead.strip() if delivery_lead else None
+
+    if start_date and end_date and end_date < start_date:
+        raise ValueError("End date cannot be earlier than start date")
+
+    if not 2000 <= year <= 2100:
+        raise ValueError("Quote year must be between 2000 and 2100")
+
+    if not 2000 <= rate_card_year <= 2100:
+        raise ValueError("Rate-card year must be between 2000 and 2100")
 
     try:
         existing_quote = db.scalar(
@@ -39,6 +60,12 @@ def create_quote(
         quote = Quote(
             quote_number=quote_number,
             customer_name=customer_name,
+            delivery_lead=delivery_lead,
+            start_date=start_date,
+            end_date=end_date,
+            year=year,
+            rate_card_year=rate_card_year,
+            budget=budget,
             status="DRAFT",
         )
 
@@ -51,12 +78,13 @@ def create_quote(
     except IntegrityError as exc:
         db.rollback()
         raise DuplicateQuoteError(
-            "A quote with this quote number already exists"
+            "A database constraint violation occurred while creating the quote."
         ) from exc
 
     except Exception:
         db.rollback()
         raise
+
 
 
 def get_all_quotes(db: Session):

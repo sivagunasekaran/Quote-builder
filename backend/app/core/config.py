@@ -10,6 +10,7 @@ class Settings(BaseSettings):
 
     APP_NAME: str = "Empower Quote Builder"
     APP_ENV: str = "development"
+    DEFAULT_BUSINESS_SECTION_ID: int = 1
 
     DATABASE_URL: str
 

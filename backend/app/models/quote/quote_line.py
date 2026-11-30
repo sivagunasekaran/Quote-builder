@@ -1,6 +1,6 @@
 
 from datetime import datetime, date
-
+from decimal import Decimal
 from sqlalchemy import (
     BigInteger,
     String,
@@ -10,6 +10,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
     Integer,
+    Numeric,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -20,11 +21,16 @@ class QuoteLine(Base):
     __tablename__ = "quote_lines"
 
     __table_args__ = (
-        UniqueConstraint(
-            "quote_id",
-            "line_number",
-            name="uq_quote_lines_quote_id_line_number",
-        ),
+    UniqueConstraint(
+        "quote_id",
+        "line_number",
+        name="uq_quote_lines_quote_id_line_number",
+    ),
+    UniqueConstraint(
+        "quote_id",
+        "employee_id",
+        name="uq_quote_lines_quote_employee",
+    ),
     )
 
     id: Mapped[int] = mapped_column(
@@ -128,6 +134,7 @@ class QuoteLine(Base):
         nullable=False,
     )
 
+    # Audit timestamps
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
         server_default=func.now(),
@@ -139,4 +146,44 @@ class QuoteLine(Base):
         server_default=func.now(),
         onupdate=func.now(),
         nullable=False,
+    )
+
+    # Business section
+    business_section_id: Mapped[int | None] = mapped_column(
+        ForeignKey("business_sections.id"),
+        nullable=True,
+        index=True,
+    )
+
+        # Effort calculation snapshot
+    effort_hours: Mapped[Decimal | None] = mapped_column(
+        Numeric(10, 2),
+        nullable=True,
+    )
+
+        # Effort calculation snapshot
+    effort_hours: Mapped[Decimal | None] = mapped_column(
+        Numeric(10, 2),
+        nullable=True,
+    )
+
+    monthly_working_hours: Mapped[Decimal | None] = mapped_column(
+        Numeric(6, 2),
+        nullable=True,
+    )
+
+    effort_convention: Mapped[str | None] = mapped_column(
+        String(20),
+        nullable=True,
+    )
+
+    # Rate and billing snapshot
+    bill_rate: Mapped[Decimal | None] = mapped_column(
+        Numeric(12, 4),
+        nullable=True,
+    )
+
+    billing_amount: Mapped[Decimal | None] = mapped_column(
+        Numeric(14, 2),
+        nullable=True,
     )

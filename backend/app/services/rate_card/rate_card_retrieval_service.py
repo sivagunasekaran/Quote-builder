@@ -1,0 +1,79 @@
+
+from sqlalchemy.orm import Session
+
+from app.models.rate_card.rate_card import RateCard
+
+
+class RateCardNotFoundError(Exception):
+    pass
+
+
+class RateCardConfigurationError(Exception):
+    pass
+
+
+class InvalidRateCardRequestError(Exception):
+    pass
+
+
+def get_rate_card(
+    db: Session,
+    *,
+    role_id: int,
+    geo_location_id: int,
+    tier_id: int,
+    year: int,
+) -> RateCard:
+    """
+    Find one rate card using:
+    role + geography + tier + year.
+
+    Business section is not part of rate matching.
+    """
+
+    if role_id <= 0:
+        raise InvalidRateCardRequestError(
+            "Role ID must be positive."
+        )
+
+    if geo_location_id <= 0:
+        raise InvalidRateCardRequestError(
+            "Geography ID must be positive."
+        )
+
+    if tier_id <= 0:
+        raise InvalidRateCardRequestError(
+            "Tier ID must be positive."
+        )
+
+    if year < 2000 or year > 2100:
+        raise InvalidRateCardRequestError(
+            "Rate-card year must be between 2000 and 2100."
+        )
+
+    matches = (
+        db.query(RateCard)
+        .filter(
+            RateCard.role_id == role_id,
+            RateCard.geo_location_id == geo_location_id,
+            RateCard.tier_id == tier_id,
+            RateCard.year == year,
+        )
+        .limit(2)
+        .all()
+    )
+
+    if not matches:
+        raise RateCardNotFoundError(
+            "No rate card found for role "
+            f"{role_id}, geography {geo_location_id}, "
+            f"tier {tier_id}, and year {year}."
+        )
+
+    if len(matches) > 1:
+        raise RateCardConfigurationError(
+            "Multiple rate cards match role, geography, "
+            "tier, and year. Check duplicate rate-card records."
+        )
+
+    return matches[0]

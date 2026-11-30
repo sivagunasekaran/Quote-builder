@@ -33,7 +33,6 @@ router = APIRouter(
     tags=["Quotes"],
 )
 
-
 @router.post(
     "/",
     response_model=QuoteResponse,
@@ -48,14 +47,18 @@ def create_new_quote(
             db=db,
             quote_number=payload.quote_number,
             customer_name=payload.customer_name,
+            delivery_lead=payload.delivery_lead,
+            start_date=payload.start_date,
+            end_date=payload.end_date,
+            year=payload.year,
+            budget=payload.budget,
+            rate_card_year=payload.rate_card_year,
         )
-
     except DuplicateQuoteError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         )
-
 
 @router.get(
     "/",

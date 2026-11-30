@@ -1,4 +1,6 @@
 
+from datetime import date
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
@@ -10,16 +12,30 @@ from app.models.employee.employee import Employee
 from app.models.quote.tier import Tier
 from app.models.quote.geo_location import GeoLocation
 from app.models.position.position_registry import PositionRegistry
+from app.models.business_section.business_section import BusinessSection
 
+from app.services.quote.effort_calculation_service import (
+    calculate_effort,
+    MONTHLY_WORKING_HOURS,
+    EffortCalculationError,
+)
 
 from app.services.position.position_registry_service import (
     allocate_position_acc_id,
     assign_employee_to_position,
-    EmployeePositionConfirmationRequired,
     EmployeeAlreadyAssignedError,
     PositionRegistryNotFoundError,
 )
 
+from app.services.quote.billing_calculation_service import (
+    calculate_quote_line_billing,
+    BillingCalculationError,
+)
+from decimal import Decimal
+
+# --------------------------------------------------
+# CUSTOM EXCEPTIONS
+# --------------------------------------------------
 
 class QuoteNotFoundError(Exception):
     pass
@@ -37,7 +53,12 @@ class DuplicateQuoteLineError(Exception):
     pass
 
 
-def _get_active_role(db: Session, role_id: int):
+
+# --------------------------------------------------
+# MASTER DATA VALIDATION
+# --------------------------------------------------
+
+def _get_active_role(db: Session, role_id: int) -> Role:
     role = db.scalar(
         select(Role).where(
             Role.id == role_id,
@@ -53,7 +74,7 @@ def _get_active_role(db: Session, role_id: int):
     return role
 
 
-def _get_active_employee(db: Session, employee_id: int):
+def _get_active_employee(db: Session, employee_id: int) -> Employee:
     employee = db.scalar(
         select(Employee).where(
             Employee.id == employee_id,
@@ -69,7 +90,7 @@ def _get_active_employee(db: Session, employee_id: int):
     return employee
 
 
-def _get_active_tier(db: Session, tier_id: int):
+def _get_active_tier(db: Session, tier_id: int) -> Tier:
     tier = db.scalar(
         select(Tier).where(
             Tier.id == tier_id,
@@ -84,19 +105,11 @@ def _get_active_tier(db: Session, tier_id: int):
 
     return tier
 
-def _update_start_date(db:Session,start_date:date,quote_line:QuoteLine):
-    quote_line.start_date = start_date
-    db.commit()
-    db.refresh(quote_line)
-    return quote_line
 
-def _update_end_date(db:Session,end_date:date,quote_line:QuoteLine):
-    quote_line.end_date = end_date
-    db.commit()
-    db.refresh(quote_line)
-    return quote_line
-
-def _get_active_geo_location(db: Session, geo_location_id: int):
+def _get_active_geo_location(
+    db: Session,
+    geo_location_id: int,
+) -> GeoLocation:
     geo = db.scalar(
         select(GeoLocation).where(
             GeoLocation.id == geo_location_id,
@@ -104,111 +117,396 @@ def _get_active_geo_location(db: Session, geo_location_id: int):
         )
     )
 
-    # if not geo:
-    #     raise InvalidQuoteLineDataError(
-    #         "Geography does not exist or is inactive"
-    #     )
+    if not geo:
+        raise InvalidQuoteLineDataError(
+            "Geography does not exist or is inactive"
+        )
 
     return geo
 
 
-from datetime import date
+def _get_active_business_section(
+    db: Session,
+    business_section_id: int,
+) -> BusinessSection:
+    section = db.scalar(
+        select(BusinessSection).where(
+            BusinessSection.id == business_section_id,
+            BusinessSection.status == "ACTIVE",
+        )
+    )
+
+    if not section:
+        raise InvalidQuoteLineDataError(
+            "Business section does not exist or is inactive"
+        )
+
+    return section
+
+
+# --------------------------------------------------
+# TIER RESOLUTION
+# --------------------------------------------------
+
+def _resolve_quote_line_tier(
+    db: Session,
+    business_section: BusinessSection,
+    tier_id: int | None,
+) -> Tier:
+    """
+    Tier-enabled sections require an explicit tier.
+
+    Tierless sections automatically use Standard.
+    """
+
+    if business_section.supports_tiers:
+        if tier_id is None:
+            raise InvalidQuoteLineDataError(
+                f"Tier selection is required for "
+                f"{business_section.section_name}."
+            )
+
+        return _get_active_tier(db, tier_id)
+
+    standard_tier = db.scalar(
+        select(Tier).where(
+            Tier.tier_name == "Standard",
+            Tier.status == "ACTIVE",
+        )
+    )
+
+    if not standard_tier:
+        raise InvalidQuoteLineDataError(
+            "Active Standard tier is not configured."
+        )
+
+    if tier_id is not None:
+        supplied_tier = _get_active_tier(db, tier_id)
+
+        if supplied_tier.id != standard_tier.id:
+            raise InvalidQuoteLineDataError(
+                f"{business_section.section_name} "
+                "only supports the Standard tier."
+            )
+
+    return standard_tier
+
+
+# --------------------------------------------------
+# EFFORT CALCULATION
+# --------------------------------------------------
+
+def calculate_quote_line_effort(
+    *,
+    quote: Quote,
+    geo_location: GeoLocation,
+    start_date: date | None,
+    end_date: date | None,
+):
+    effective_start_date = start_date or quote.start_date
+    effective_end_date = end_date or quote.end_date
+
+    if not effective_start_date or not effective_end_date:
+        raise InvalidQuoteLineDataError(
+            "Start date and end date are required. "
+            "Provide position dates or configure quote dates."
+        )
+
+    geography = geo_location.geo_name
+
+    if geography not in MONTHLY_WORKING_HOURS:
+        raise InvalidQuoteLineDataError(
+            f"Unsupported geography: {geography}"
+        )
+
+    try:
+        effort_hours = calculate_effort(
+            start_date=effective_start_date,
+            end_date=effective_end_date,
+            geography=geography,
+            convention=quote.convention,
+        )
+
+    except EffortCalculationError as exc:
+        raise InvalidQuoteLineDataError(str(exc)) from exc
+
+    monthly_hours = MONTHLY_WORKING_HOURS[geography]
+
+    return (
+        effective_start_date,
+        effective_end_date,
+        effort_hours,
+        monthly_hours,
+    )
+
+# --------------------------------------------------
+# BILLING CALCULATION
+# --------------------------------------------------
+
+def calculate_quote_line_amount(
+    db: Session,
+    *,
+    quote: Quote,
+    role_id: int,
+    geo_location_id: int,
+    tier_id: int,
+    effort_hours: Decimal,
+) -> tuple[Decimal, Decimal]:
+    """Calculate billing using role, geography, tier and rate-card year."""
+    if quote.rate_card_year is None:
+        raise InvalidQuoteLineDataError(
+            "Rate-card year is not configured for this quote."
+        )
+
+    try:
+        return calculate_quote_line_billing(
+            db=db,
+            role_id=role_id,
+            geo_location_id=geo_location_id,
+            tier_id=tier_id,
+            year=quote.rate_card_year,
+            effort_hours=effort_hours,
+        )
+    except BillingCalculationError as exc:
+        raise InvalidQuoteLineDataError(str(exc)) from exc
+
+
+# --------------------------------------------------
+# QUOTE VALIDATION
+# --------------------------------------------------
+
+def _get_draft_quote_for_update(
+    db: Session,
+    quote_number: str,
+) -> Quote:
+    quote = db.scalar(
+        select(Quote)
+        .where(Quote.quote_number == quote_number)
+        .with_for_update()
+    )
+
+    if not quote:
+        raise QuoteNotFoundError("Quote not found")
+
+    if quote.status != "DRAFT":
+        raise InvalidQuoteLineDataError(
+            "Only DRAFT quotes can be modified"
+        )
+
+    return quote
+
+def _get_editable_quote_line(
+    db: Session,
+    line_id: int,
+) -> QuoteLine:
+    """
+    Lock records in a consistent order:
+    parent quote first, then quote line.
+    """
+
+    # Step 1: Find the parent quote ID.
+    quote_id = db.scalar(
+        select(QuoteLine.quote_id)
+        .where(QuoteLine.id == line_id)
+    )
+
+    if quote_id is None:
+        raise QuoteLineNotFoundError("Quote line not found")
+
+    # Step 2: Lock the parent quote.
+    quote = db.scalar(
+        select(Quote)
+        .where(Quote.id == quote_id)
+        .with_for_update()
+    )
+
+    if not quote:
+        raise QuoteNotFoundError("Associated quote not found")
+
+    if quote.status != "DRAFT":
+        raise InvalidQuoteLineDataError(
+            "Only DRAFT quotes can be modified"
+        )
+
+    # Step 3: Lock the quote line.
+    line = db.scalar(
+        select(QuoteLine)
+        .where(
+            QuoteLine.id == line_id,
+            QuoteLine.quote_id == quote_id,
+        )
+        .with_for_update()
+    )
+
+    if not line:
+        raise QuoteLineNotFoundError("Quote line not found")
+
+    return line
+
+# --------------------------------------------------
+# CREATE QUOTE LINE
+# --------------------------------------------------
 
 def create_quote_line(
     db: Session,
     quote_number: str,
     line_number: int,
     role_id: int,
+    business_section_id: int,
+    geo_location_id: int,
     tier_id: int | None = None,
-    geo_location_id: int | None = None,
     employee_id: int | None = None,
     start_date: date | None = None,
     end_date: date | None = None,
 ):
+    """
+    Create a quote line.
+
+    Business rules:
+    1. Only DRAFT quotes can be modified.
+    2. Role, business section and geography must be active.
+    3. A valid tier must be resolved for rate-card lookup.
+    4. Rate-card lookup uses:
+       role_id + geo_location_id + tier_id + rate_card_year.
+    5. Business section is stored for classification only.
+    6. Billing is calculated before creating the quote line.
+    7. A provisional ACC ID is allocated for the new position.
+    8. If an employee is supplied, assign_employee_to_position()
+       handles existing and new employee mappings.
+    9. All operations are committed in one transaction.
+    """
+
     try:
-        quote = db.scalar(
-            select(Quote)
-            .where(Quote.quote_number == quote_number)
-            .with_for_update()
+        # --------------------------------------------------
+        # 1. Retrieve and lock the draft quote
+        # --------------------------------------------------
+        quote = _get_draft_quote_for_update(
+            db=db,
+            quote_number=quote_number,
         )
 
-        if not quote:
-            raise QuoteNotFoundError("Quote not found")
-
-        if quote.status != "DRAFT":
+        # --------------------------------------------------
+        # 2. Validate rate-card year
+        # --------------------------------------------------
+        if quote.rate_card_year is None:
             raise InvalidQuoteLineDataError(
-                "Only DRAFT quotes can be modified"
+                "Rate-card year is not configured for this quote."
             )
 
-        _get_active_role(db, role_id)
-        _get_active_tier(db, tier_id)
-        _get_active_geo_location(db, geo_location_id)
-
-        # Check duplicate line number.
-        existing_line = db.scalar(
-            select(QuoteLine).where(
-                QuoteLine.quote_id == quote.id,
-                QuoteLine.line_number == line_number,
-            )
+        # --------------------------------------------------
+        # 3. Validate active master data
+        # --------------------------------------------------
+        _get_active_role(
+            db=db,
+            role_id=role_id,
         )
 
-        if existing_line:
-            raise DuplicateQuoteLineError(
-                "This line number already exists in the quote"
+        business_section = _get_active_business_section(
+            db=db,
+            business_section_id=business_section_id,
+        )
+
+        geo_location = _get_active_geo_location(
+            db=db,
+            geo_location_id=geo_location_id,
+        )
+
+        # --------------------------------------------------
+        # 4. Resolve tier
+        # --------------------------------------------------
+        resolved_tier = _resolve_quote_line_tier(
+            db=db,
+            business_section=business_section,
+            tier_id=tier_id,
+        )
+
+        if resolved_tier is None:
+            raise InvalidQuoteLineDataError(
+                "A valid tier is required for rate-card calculation."
             )
 
-        employee = None
+        # --------------------------------------------------
+        # 5. Calculate effort
+        # --------------------------------------------------
+        (
+            effective_start_date,
+            effective_end_date,
+            effort_hours,
+            monthly_hours,
+        ) = calculate_quote_line_effort(
+            quote=quote,
+            geo_location=geo_location,
+            start_date=start_date,
+            end_date=end_date,
+        )
 
-        if employee_id is not None:
-            employee = _get_active_employee(db, employee_id)
+        # --------------------------------------------------
+        # 6. Calculate billing
+        # --------------------------------------------------
+        bill_rate, billing_amount = calculate_quote_line_billing(
+            db=db,
+            role_id=role_id,
+            geo_location_id=geo_location_id,
+            tier_id=resolved_tier.id,
+            year=quote.rate_card_year,
+            effort_hours=effort_hours,
+        )
 
-            # A new quote line always gets a new position.
-            # If this employee already has another position,
-            # do not silently replace their existing ACC ID.
-            existing_position = db.scalar(
-                select(PositionRegistry).where(
-                    PositionRegistry.employee_id == employee_id
-                )
-            )
-
-            if existing_position:
-                raise EmployeePositionConfirmationRequired(
-                    employee_id=employee_id,
-                    existing_acc_id=existing_position.position_acc_id,
-                    target_acc_id=None,
-                    quote_line_id=0,
-                )
-
-        # Create the quote line initially as unstaffed.
+        # --------------------------------------------------
+        # 7. Create quote line
+        # --------------------------------------------------
         line = QuoteLine(
             quote_id=quote.id,
             line_number=line_number,
+
+            position_type="NEW",
+            position_acc_id=None,
+
             role_id=role_id,
-            tier_id=tier_id,
+            business_section_id=business_section_id,
             geo_location_id=geo_location_id,
-            employee_id=employee_id,
-            start_date=start_date,
-            end_date=end_date,
+            tier_id=resolved_tier.id,
+
+            employee_id=None,
+            resource_name=None,
+
+            status="UNSTAFFED",
+
+            start_date=effective_start_date,
+            end_date=effective_end_date,
+
+            effort_hours=effort_hours,
+            monthly_working_hours=monthly_hours,
+            effort_convention=quote.convention,
+
+            bill_rate=bill_rate,
+            billing_amount=billing_amount,
         )
 
         db.add(line)
         db.flush()
 
-        # Every new line receives a provisional position ACC ID.
+        # --------------------------------------------------
+        # 8. Allocate provisional position ACC ID
+        # --------------------------------------------------
         allocate_position_acc_id(
             db=db,
             quote_line_id=line.id,
         )
 
-        # If an employee was supplied and has no existing position,
-        # attach them to the newly allocated position.
-        if employee is not None:
+        # --------------------------------------------------
+        # 9. Assign employee if provided
+        # --------------------------------------------------
+        if employee_id is not None:
             assign_employee_to_position(
                 db=db,
                 quote_line_id=line.id,
                 employee_id=employee_id,
             )
 
+        # --------------------------------------------------
+        # 10. Commit transaction
+        # --------------------------------------------------
         db.commit()
         db.refresh(line)
 
@@ -216,17 +514,35 @@ def create_quote_line(
 
     except IntegrityError as exc:
         db.rollback()
-        raise DuplicateQuoteLineError(
-            "Could not create quote line. Check for duplicate line number "
-            "or conflicting position assignment."
-        ) from exc
+
+        error_text = str(getattr(exc, "orig", exc))
+
+        if "uq_quote_lines_quote_id_line_number" in error_text:
+            raise DuplicateQuoteLineError(
+                f"Line number {line_number} already exists "
+                f"for quote {quote_number}."
+            ) from exc
+
+        if "uq_quote_lines_quote_employee" in error_text:
+            raise EmployeeAlreadyAssignedError(
+                "This employee is already assigned to another line "
+                "in this quote."
+            ) from exc
+
+        raise
 
     except Exception:
         db.rollback()
         raise
 
+# --------------------------------------------------
+# GET QUOTE LINES
+# --------------------------------------------------
 
-def get_quote_lines(db: Session, quote_number: str):
+def get_quote_lines(
+    db: Session,
+    quote_number: str,
+):
     quote = db.scalar(
         select(Quote).where(
             Quote.quote_number == quote_number
@@ -245,106 +561,217 @@ def get_quote_lines(db: Session, quote_number: str):
     return list(db.scalars(statement).all())
 
 
-def update_quote_line_employee(
+# --------------------------------------------------
+# UNIFIED QUOTE LINE UPDATE
+# --------------------------------------------------
+
+def _void_unused_provisional_position(
     db: Session,
-    line_id: int,
+    position: PositionRegistry | None,
+    position_acc_id: str | None,
+) -> None:
+    """Void a provisional position only when no line references it."""
+    if (
+        position is None
+        or position.status != "PROVISIONAL"
+        or position.employee_id is not None
+        or position_acc_id is None
+    ):
+        return
+
+    remaining_reference = db.scalar(
+        select(QuoteLine.id)
+        .where(QuoteLine.position_acc_id == position_acc_id)
+        .limit(1)
+    )
+
+    if remaining_reference is None:
+        position.status = "VOID"
+
+
+def _apply_employee_assignment(
+    db: Session,
+    *,
+    line: QuoteLine,
     employee_id: int | None,
-):
+) -> None:
+    """Apply assignment changes without committing; caller owns transaction."""
+    old_position_acc_id = line.position_acc_id
+    current_position = None
+
+    if old_position_acc_id:
+        current_position = db.scalar(
+            select(PositionRegistry)
+            .where(PositionRegistry.position_acc_id == old_position_acc_id)
+            .with_for_update()
+        )
+        if current_position is None:
+            raise PositionRegistryNotFoundError(
+                f"Position {old_position_acc_id} was not found"
+            )
+
+    # Explicit null means unassign and allocate a fresh provisional position.
+    if employee_id is None:
+        line.employee_id = None
+        line.resource_name = None
+        line.status = "UNSTAFFED"
+        line.position_acc_id = None
+        line.position_type = "NEW"
+        db.flush()
+
+        allocate_position_acc_id(db=db, quote_line_id=line.id)
+        _void_unused_provisional_position(
+            db, current_position, old_position_acc_id
+        )
+        return
+
+    _get_active_employee(db, employee_id)
+
+    employee_position = db.scalar(
+        select(PositionRegistry)
+        .where(PositionRegistry.employee_id == employee_id)
+        .with_for_update()
+    )
+
+    # A new employee needs an available provisional position.
+    # An employee with a permanent mapping will reuse that mapping in
+    # assign_employee_to_position().
+    if employee_position is None:
+        needs_new_position = (
+            current_position is None
+            or current_position.status != "PROVISIONAL"
+            or (
+                current_position.employee_id is not None
+                and current_position.employee_id != employee_id
+            )
+        )
+
+        if needs_new_position:
+            line.position_acc_id = None
+            db.flush()
+            allocate_position_acc_id(db=db, quote_line_id=line.id)
+            _void_unused_provisional_position(
+                db, current_position, old_position_acc_id
+            )
+
+    # This service validates quote-level duplicate assignment and handles
+    # permanent ACC ID reuse. It must not commit its own transaction.
+    assign_employee_to_position(
+        db=db,
+        quote_line_id=line.id,
+        employee_id=employee_id,
+    )
+
+
+def update_quote_line(
+    db: Session,
+    *,
+    line_id: int,
+    role_id: int,
+    business_section_id: int,
+    tier_id: int | None,
+    geo_location_id: int,
+    employee_id: int | None,
+    start_date: date | None,
+    end_date: date | None,
+) -> QuoteLine:
+    """Replace all editable quote-line values in one atomic transaction."""
     try:
+        # Locks parent quote first, then quote line; also verifies DRAFT status.
         line = _get_editable_quote_line(db, line_id)
+        quote = db.get(Quote, line.quote_id)
+        if quote is None:
+            raise QuoteNotFoundError("Associated quote not found")
 
-        if employee_id is None:
-            # Unassign employee from this position.
-            if line.position_acc_id:
-                position = db.scalar(
-                    select(PositionRegistry)
-                    .where(
-                        PositionRegistry.position_acc_id
-                        == line.position_acc_id
-                    )
-                    .with_for_update()
-                )
+        if quote.rate_card_year is None:
+            raise InvalidQuoteLineDataError(
+                "Rate-card year is not configured for this quote."
+            )
 
-                if position and position.employee_id == line.employee_id:
-                    position.employee_id = None
+        _get_active_role(db, role_id)
+        business_section = _get_active_business_section(
+            db, business_section_id
+        )
+        geo_location = _get_active_geo_location(db, geo_location_id)
+        resolved_tier = _resolve_quote_line_tier(
+            db, business_section, tier_id
+        )
 
-            line.employee_id = None
-            line.status = "UNSTAFFED"
+        # PUT replaces date values. Null dates fall back to quote-level dates,
+        # consistent with create_quote_line() and effort calculation rules.
+        effective_start_date = start_date or quote.start_date
+        effective_end_date = end_date or quote.end_date
 
-            db.commit()
-            db.refresh(line)
+        (
+            calculated_start_date,
+            calculated_end_date,
+            effort_hours,
+            monthly_hours,
+        ) = calculate_quote_line_effort(
+            quote=quote,
+            geo_location=geo_location,
+            start_date=effective_start_date,
+            end_date=effective_end_date,
+        )
 
-            return line
+        bill_rate, billing_amount = calculate_quote_line_amount(
+            db,
+            quote=quote,
+            role_id=role_id,
+            geo_location_id=geo_location_id,
+            tier_id=resolved_tier.id,
+            effort_hours=effort_hours,
+        )
 
-        _get_active_employee(db, employee_id)
+        # Apply classification, dates, effort and billing snapshots.
+        line.role_id = role_id
+        line.business_section_id = business_section_id
+        line.tier_id = resolved_tier.id
+        line.geo_location_id = geo_location_id
+        line.start_date = calculated_start_date
+        line.end_date = calculated_end_date
+        line.effort_hours = effort_hours
+        line.monthly_working_hours = monthly_hours
+        line.effort_convention = quote.convention
+        line.bill_rate = bill_rate
+        line.billing_amount = billing_amount
 
-        # Delegate assignment and existing-position checks.
-        assign_employee_to_position(
-            db=db,
-            quote_line_id=line_id,
+        # Assignment is part of the same transaction. Any error rolls back
+        # the classification and billing changes above as well.
+        _apply_employee_assignment(
+            db,
+            line=line,
             employee_id=employee_id,
         )
 
         db.commit()
         db.refresh(line)
-
         return line
+
+    except IntegrityError as exc:
+        db.rollback()
+        error_text = str(getattr(exc, "orig", exc))
+
+        if "uq_quote_lines_quote_employee" in error_text:
+            raise EmployeeAlreadyAssignedError(
+                "This employee is already assigned to another line in this quote."
+            ) from exc
+
+        raise
 
     except Exception:
         db.rollback()
         raise
 
 
-def _get_editable_quote_line(db: Session, line_id: int):
-    line = db.scalar(
-        select(QuoteLine)
-        .where(QuoteLine.id == line_id)
-        .with_for_update()
-    )
+# --------------------------------------------------
+# DELETE QUOTE LINE
+# --------------------------------------------------
 
-    if not line:
-        raise QuoteLineNotFoundError("Quote line not found")
-
-    quote = db.scalar(
-        select(Quote)
-        .where(Quote.id == line.quote_id)
-        .with_for_update()
-    )
-
-    if not quote:
-        raise QuoteNotFoundError("Associated quote not found")
-
-    if quote.status != "DRAFT":
-        raise InvalidQuoteLineDataError(
-            "Only DRAFT quotes can be modified"
-        )
-
-    return line
-
-
-def update_quote_line_role(
+def delete_quote_line(
     db: Session,
     line_id: int,
-    role_id: int,
 ):
-    try:
-        line = _get_editable_quote_line(db, line_id)
-
-        _get_active_role(db, role_id)
-
-        line.role_id = role_id
-
-        db.commit()
-        db.refresh(line)
-
-        return line
-
-    except Exception:
-        db.rollback()
-        raise
-
-
-def delete_quote_line(db: Session, line_id: int):
     try:
         line = _get_editable_quote_line(db, line_id)
 
@@ -360,20 +787,27 @@ def delete_quote_line(db: Session, line_id: int):
                 .with_for_update()
             )
 
+        position_acc_id = line.position_acc_id
+
         db.delete(line)
         db.flush()
 
-        if position and position.status == "PROVISIONAL":
+        if (
+            position
+            and position.status == "PROVISIONAL"
+            and position.employee_id is None
+        ):
             remaining_reference = db.scalar(
                 select(QuoteLine.id)
                 .where(
-                    QuoteLine.position_acc_id
-                    == position.position_acc_id
+                    QuoteLine.position_acc_id == position_acc_id
                 )
                 .limit(1)
             )
 
             if remaining_reference is None:
+                # Void only an unused provisional position.
+                # Never remove a permanent employee registry mapping.
                 position.status = "VOID"
 
         db.commit()
@@ -385,57 +819,3 @@ def delete_quote_line(db: Session, line_id: int):
         raise
 
 
-def update_quote_line_classification(
-    db: Session,
-    quote_number: str,
-    line_id: int,
-    tier_id: int,
-    geo_location_id: int,
-    start_date: date | None = None,
-    end_date: date | None = None,
-):
-    try:
-        quote = db.scalar(
-            select(Quote)
-            .where(Quote.quote_number == quote_number)
-            .with_for_update()
-        )
-
-        if not quote:
-            raise QuoteNotFoundError("Quote not found")
-
-        if quote.status != "DRAFT":
-            raise InvalidQuoteLineDataError(
-                "Only DRAFT quotes can be modified"
-            )
-
-        line = db.scalar(
-            select(QuoteLine)
-            .where(
-                QuoteLine.id == line_id,
-                QuoteLine.quote_id == quote.id,
-            )
-            .with_for_update()
-        )
-
-        if not line:
-            raise QuoteLineNotFoundError(
-                "Quote line not found in this quote"
-            )
-
-        _get_active_tier(db, tier_id)
-        _get_active_geo_location(db, geo_location_id)
-        _update_start_date(db,start_date,line) if start_date else None
-        _update_end_date(db,end_date,line) if end_date else None
-
-        line.tier_id = tier_id
-        line.geo_location_id = geo_location_id
-
-        db.commit()
-        db.refresh(line)
-
-        return line
-
-    except Exception:
-        db.rollback()
-        raise
