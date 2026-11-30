@@ -11,10 +11,13 @@ from sqlalchemy import (
     Numeric,
     ForeignKey,
     func,
+    Column
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.base import Base
+
+from sqlalchemy import ForeignKey
 
 
 class Quote(Base):
@@ -94,6 +97,11 @@ class Quote(Base):
         nullable=False
     )
 
+    rate_card_year = Column(
+    Integer,
+    nullable=True,
+    )      
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
         server_default=func.now(),
@@ -106,3 +114,5 @@ class Quote(Base):
         onupdate=func.now(),
         nullable=False
     )
+
+    

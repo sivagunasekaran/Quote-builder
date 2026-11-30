@@ -111,3 +111,5 @@ class RateCard(Base):
         onupdate=func.now(),
         nullable=False,
     )
+
+    
