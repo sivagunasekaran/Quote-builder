@@ -1,724 +1,420 @@
-
+from datetime import date
+from decimal import Decimal
 from uuid import uuid4
-import pytest
-from sqlalchemy import select, func
 
+import pytest
+from sqlalchemy import delete, func, or_, select
+
+from app.models.business_section.business_section import BusinessSection
 from app.models.employee.employee import Employee
-from app.models.role.role import Role
+from app.models.position.position_registry import PositionRegistry
+from app.models.quote.geo_location import GeoLocation
 from app.models.quote.quote import Quote
 from app.models.quote.quote_line import QuoteLine
-from app.models.position.position_registry import PositionRegistry
+from app.models.quote.tier import Tier
+from app.models.role.role import Role
+from app.services.position.position_registry_service import EmployeeAlreadyAssignedError
+from app.services.quote import quote_line_service
+from app.services.quote.effort_calculation_service import MONTHLY_WORKING_HOURS
 
-from app.services.position.position_registry_service import (
-    assign_employee_to_position,
-)
-from app.services.position.position_registry_service import (
-    assign_employee_to_position,
-    EmployeeAlreadyAssignedError,
-)
-from app.services.quote.quote_line_service import (
-    update_quote_line_employee,
-)
-from app.services.quote.quote_line_service import (
-    update_quote_line_employee,
-    delete_quote_line,
-)
+START_DATE = date(2026, 1, 1)
+END_DATE = date(2026, 3, 31)
+TEST_BILL_RATE = Decimal("100.0000")
+TEST_BILLING_AMOUNT = Decimal("10000.00")
 
-def test_existing_employee_reuses_registered_acc_id(db):
-    # Arrange: use the existing test employee.
-    employee = db.get(Employee, 2)
 
-    assert employee is not None
-    assert employee.status == "ACTIVE"
+@pytest.fixture
+def quote_line_scenario(db, monkeypatch):
+    """Create isolated quote-line data; clean up only rows created by this fixture."""
+    monkeypatch.setattr(
+        quote_line_service,
+        "calculate_quote_line_billing",
+        lambda **kwargs: (TEST_BILL_RATE, TEST_BILLING_AMOUNT),
+    )
 
-    existing_position = db.scalar(
-        select(PositionRegistry).where(
-            PositionRegistry.employee_id == employee.id
+    role = db.scalar(
+        select(Role).where(Role.status == "ACTIVE").order_by(Role.id).limit(1)
+    )
+    section = db.scalar(
+        select(BusinessSection)
+        .where(BusinessSection.status == "ACTIVE")
+        .order_by(BusinessSection.id)
+        .limit(1)
+    )
+    tier = db.scalar(
+        select(Tier)
+        .where(Tier.status == "ACTIVE", Tier.tier_name == "Standard")
+        .order_by(Tier.id)
+        .limit(1)
+    )
+    geographies = db.scalars(
+        select(GeoLocation)
+        .where(GeoLocation.status == "ACTIVE")
+        .order_by(GeoLocation.id)
+    ).all()
+    geography = next(
+        (item for item in geographies if item.geo_name in MONTHLY_WORKING_HOURS),
+        None,
+    )
+
+    assert role is not None, "An ACTIVE role is required in the test database"
+    assert section is not None, "An ACTIVE business section is required"
+    assert tier is not None, "An ACTIVE Standard tier is required"
+    assert geography is not None, (
+        "An ACTIVE geography matching MONTHLY_WORKING_HOURS is required"
+    )
+
+    employee_ids = []
+    quote_ids = []
+
+    def make_employee(label="Integration Employee"):
+        employee = Employee(
+            acc_id=f"TEST-{uuid4().hex[:12]}",
+            employee_name=f"{label}-{uuid4().hex[:6]}",
+            status="ACTIVE",
         )
-    )
+        db.add(employee)
+        db.flush()
+        employee_ids.append(employee.id)
+        return employee
 
-    assert existing_position is not None
-    assert existing_position.position_acc_id == "ACC-002"
-    assert existing_position.status == "ISSUED"
-
-    role = db.scalar(
-        select(Role).where(Role.status == "ACTIVE").limit(1)
-    )
-
-    assert role is not None
-
-    # Create an isolated DRAFT quote.
-    quote = Quote(
-        quote_number=f"TEST-{uuid4().hex[:12]}",
-        status="DRAFT",
-    )
-
-    db.add(quote)
-    db.flush()
-
-    # Create a provisional position.
-    provisional = PositionRegistry(
-        position_acc_id=None,
-        employee_id=None,
-        resource_name=None,
-        status="PROVISIONAL",
-        originating_quote_id=quote.id,
-    )
-
-    db.add(provisional)
-    db.flush()
-
-    provisional.position_acc_id = f"ACC-{provisional.id:03d}"
-
-    db.flush()
-
-    # Create an unstaffed quote line referencing the provisional ID.
-    line = QuoteLine(
-        quote_id=quote.id,
-        line_number=1,
-        position_type="NEW",
-        position_acc_id=provisional.position_acc_id,
-        employee_id=None,
-        resource_name=None,
-        role_id=role.id,
-        status="UNSTAFFED",
-    )
-
-    db.add(line)
-    db.flush()
-
-    # Act: assign the employee.
-    result = assign_employee_to_position(
-        db=db,
-        quote_line_id=line.id,
-        employee_id=employee.id,
-    )
-
-    # Assert: existing ACC ID is reused.
-    assert result.position_acc_id == "ACC-002"
-
-    assert line.position_acc_id == "ACC-002"
-    assert line.position_type == "EXISTING"
-    assert line.employee_id == employee.id
-    assert line.resource_name == employee.employee_name
-    assert line.status == "STAFFED"
-
-    # Permanent registry mapping must remain unchanged.
-    assert existing_position.employee_id == employee.id
-    assert existing_position.status == "ISSUED"
-
-    # No duplicate permanent registry entry was created.
-    registry_count = db.scalar(
-        select(func.count())
-        .select_from(PositionRegistry)
-        .where(PositionRegistry.employee_id == employee.id)
-    )
-
-    assert registry_count == 1
-
-    # Unused provisional position should be voided.
-    assert provisional.status == "VOID"
-
-
-def test_new_employee_gets_provisional_position(db):
-    # Arrange: create a new employee without a registry mapping.
-    employee = Employee(
-        acc_id=f"TEST-{uuid4().hex[:10]}",
-        employee_name="Integration Test Employee",
-        status="ACTIVE",
-    )
-
-    db.add(employee)
-    db.flush()
-
-    # Verify that the employee has no existing position mapping.
-    existing_position = db.scalar(
-        select(PositionRegistry).where(
-            PositionRegistry.employee_id == employee.id
+    def make_quote():
+        quote = Quote(
+            quote_number=f"TEST-{uuid4().hex[:12]}",
+            status="DRAFT",
+            year=2026,
+            rate_card_year=2025,
+            convention="ail",
+            start_date=START_DATE,
+            end_date=END_DATE,
         )
-    )
+        db.add(quote)
+        db.flush()
+        quote_ids.append(quote.id)
+        return quote
 
-    assert existing_position is None
-
-    role = db.scalar(
-        select(Role).where(Role.status == "ACTIVE").limit(1)
-    )
-
-    assert role is not None
-
-    # Create an isolated DRAFT quote.
-    quote = Quote(
-        quote_number=f"TEST-{uuid4().hex[:12]}",
-        status="DRAFT",
-    )
-
-    db.add(quote)
-    db.flush()
-
-    # Create a provisional position.
-    provisional = PositionRegistry(
-        position_acc_id=None,
-        employee_id=None,
-        resource_name=None,
-        status="PROVISIONAL",
-        originating_quote_id=quote.id,
-    )
-
-    db.add(provisional)
-    db.flush()
-
-    provisional.position_acc_id = f"ACC-{provisional.id:03d}"
-    db.flush()
-
-    # Create an unstaffed quote line.
-    line = QuoteLine(
-        quote_id=quote.id,
-        line_number=1,
-        position_type="NEW",
-        position_acc_id=provisional.position_acc_id,
-        employee_id=None,
-        resource_name=None,
-        role_id=role.id,
-        status="UNSTAFFED",
-    )
-
-    db.add(line)
-    db.flush()
-
-    # Act: assign the new employee.
-    result = assign_employee_to_position(
-        db=db,
-        quote_line_id=line.id,
-        employee_id=employee.id,
-    )
-
-    # Assert: employee is assigned to the provisional position.
-    assert result.position_acc_id == provisional.position_acc_id
-
-    assert line.position_type == "NEW"
-    assert line.employee_id == employee.id
-    assert line.resource_name == employee.employee_name
-    assert line.status == "STAFFED"
-
-    # Registry mapping should now belong to this employee.
-    assert provisional.employee_id == employee.id
-    assert provisional.resource_name == employee.employee_name
-    assert provisional.status == "PROVISIONAL"
-
-    # Exactly one registry mapping should exist for this employee.
-    registry_count = db.scalar(
-        select(func.count())
-        .select_from(PositionRegistry)
-        .where(PositionRegistry.employee_id == employee.id)
-    )
-
-    assert registry_count == 1
-
-def test_same_employee_cannot_be_assigned_twice_in_same_quote(db):
-    # Arrange: create a new employee.
-    employee = Employee(
-        acc_id=f"TEST-{uuid4().hex[:10]}",
-        employee_name="Duplicate Assignment Test",
-        status="ACTIVE",
-    )
-    db.add(employee)
-    db.flush()
-
-    role = db.scalar(
-        select(Role).where(Role.status == "ACTIVE").limit(1)
-    )
-    assert role is not None
-
-    quote = Quote(
-        quote_number=f"TEST-{uuid4().hex[:12]}",
-        status="DRAFT",
-    )
-    db.add(quote)
-    db.flush()
-
-    # Create two provisional positions.
-    positions = []
-
-    for line_number in (1, 2):
+    def make_position(quote=None, employee=None, status="PROVISIONAL"):
         position = PositionRegistry(
             position_acc_id=None,
-            employee_id=None,
-            resource_name=None,
-            status="PROVISIONAL",
-            originating_quote_id=quote.id,
+            employee_id=employee.id if employee else None,
+            resource_name=employee.employee_name if employee else None,
+            status=status,
+            originating_quote_id=quote.id if quote else None,
         )
         db.add(position)
         db.flush()
-
         position.position_acc_id = f"ACC-{position.id:03d}"
         db.flush()
+        return position
 
+    def make_line(quote, line_number=1, position=None):
+        if position is None:
+            position = make_position(quote=quote)
         line = QuoteLine(
             quote_id=quote.id,
             line_number=line_number,
             position_type="NEW",
             position_acc_id=position.position_acc_id,
+            role_id=role.id,
+            business_section_id=section.id,
+            tier_id=tier.id,
+            geo_location_id=geography.id,
             employee_id=None,
             resource_name=None,
-            role_id=role.id,
             status="UNSTAFFED",
+            start_date=START_DATE,
+            end_date=END_DATE,
+            effort_hours=Decimal("100.00"),
+            monthly_working_hours=Decimal("180.00"),
+            effort_convention=quote.convention,
+            bill_rate=TEST_BILL_RATE,
+            billing_amount=TEST_BILLING_AMOUNT,
         )
         db.add(line)
         db.flush()
+        return line
 
-        positions.append((position, line))
-
-    first_position, first_line = positions[0]
-    second_position, second_line = positions[1]
-
-    # Act 1: first assignment should succeed.
-    first_result = assign_employee_to_position(
-        db=db,
-        quote_line_id=first_line.id,
-        employee_id=employee.id,
-    )
-
-    assert first_result.employee_id == employee.id
-    assert first_line.status == "STAFFED"
-
-    # Act 2: assigning the same employee to another line must fail.
-    with pytest.raises(EmployeeAlreadyAssignedError):
-        assign_employee_to_position(
+    def update_line(line, employee_id):
+        return quote_line_service.update_quote_line(
             db=db,
-            quote_line_id=second_line.id,
-            employee_id=employee.id,
+            line_id=line.id,
+            role_id=role.id,
+            business_section_id=section.id,
+            tier_id=tier.id,
+            geo_location_id=geography.id,
+            employee_id=employee_id,
+            start_date=START_DATE,
+            end_date=END_DATE,
         )
 
-    # Assert: original assignment remains unchanged.
-    assert first_line.employee_id == employee.id
-    assert first_line.status == "STAFFED"
+    yield {
+        "db": db,
+        "role": role,
+        "section": section,
+        "geography": geography,
+        "tier": tier,
+        "make_employee": make_employee,
+        "make_quote": make_quote,
+        "make_position": make_position,
+        "make_line": make_line,
+        "update_line": update_line,
+    }
 
-    # Second position must remain unassigned.
-    assert second_line.employee_id is None
-    assert second_line.status == "UNSTAFFED"
-    assert second_position.employee_id is None
-    assert second_position.status == "PROVISIONAL"
+    # The services under test commit internally; cleanup must therefore be explicit.
+    db.rollback()
+    if quote_ids:
+        db.execute(delete(QuoteLine).where(QuoteLine.quote_id.in_(quote_ids)))
+        db.flush()
 
-    # Exactly one permanent registry mapping exists.
-    registry_count = db.scalar(
+    registry_conditions = []
+    if quote_ids:
+        registry_conditions.append(
+            PositionRegistry.originating_quote_id.in_(quote_ids)
+        )
+    if employee_ids:
+        registry_conditions.append(PositionRegistry.employee_id.in_(employee_ids))
+    if registry_conditions:
+        db.execute(delete(PositionRegistry).where(or_(*registry_conditions)))
+        db.flush()
+
+    if quote_ids:
+        db.execute(delete(Quote).where(Quote.id.in_(quote_ids)))
+        db.flush()
+    if employee_ids:
+        db.execute(delete(Employee).where(Employee.id.in_(employee_ids)))
+        db.flush()
+    db.commit()
+
+
+def registry_count(db, employee_id):
+    return db.scalar(
         select(func.count())
         .select_from(PositionRegistry)
-        .where(PositionRegistry.employee_id == employee.id)
+        .where(PositionRegistry.employee_id == employee_id)
     )
-    assert registry_count == 1
 
-def test_unassign_employee_preserves_permanent_acc_id(db):
-    employee = None
-    quote = None
 
-    try:
-        # Arrange: create a new employee.
-        employee = Employee(
-            acc_id=f"TEST-{uuid4().hex[:10]}",
-            employee_name="Unassignment Test Employee",
-            status="ACTIVE",
+def test_existing_employee_reuses_permanent_acc_id_and_voids_unused_provisional(
+    quote_line_scenario,
+):
+    s = quote_line_scenario
+    db = s["db"]
+    employee = s["make_employee"]("Existing")
+    quote = s["make_quote"]()
+    permanent = s["make_position"](employee=employee, status="ISSUED")
+    provisional = s["make_position"](quote=quote)
+    line = s["make_line"](quote, position=provisional)
+
+    result = s["update_line"](line, employee.id)
+
+    assert result.position_acc_id == permanent.position_acc_id
+    assert result.position_type == "EXISTING"
+    assert result.employee_id == employee.id
+    assert result.resource_name == employee.employee_name
+    assert result.status == "STAFFED"
+    db.refresh(permanent)
+    db.refresh(provisional)
+    assert permanent.status == "ISSUED"
+    assert permanent.employee_id == employee.id
+    assert provisional.status == "VOID"
+    assert registry_count(db, employee.id) == 1
+
+
+def test_new_employee_is_registered_to_provisional_position(quote_line_scenario):
+    s = quote_line_scenario
+    db = s["db"]
+    employee = s["make_employee"]("New")
+    quote = s["make_quote"]()
+    provisional = s["make_position"](quote=quote)
+    line = s["make_line"](quote, position=provisional)
+
+    assert registry_count(db, employee.id) == 0
+    result = s["update_line"](line, employee.id)
+
+    db.refresh(provisional)
+    assert result.position_acc_id == provisional.position_acc_id
+    assert result.position_type == "NEW"
+    assert result.employee_id == employee.id
+    assert result.resource_name == employee.employee_name
+    assert result.status == "STAFFED"
+    assert provisional.employee_id == employee.id
+    assert provisional.resource_name == employee.employee_name
+    assert provisional.status == "PROVISIONAL"
+    assert registry_count(db, employee.id) == 1
+
+
+def test_same_employee_cannot_be_assigned_to_two_lines_in_same_quote(
+    quote_line_scenario,
+):
+    s = quote_line_scenario
+    db = s["db"]
+    employee = s["make_employee"]("Duplicate")
+    quote = s["make_quote"]()
+    first = s["make_line"](quote, line_number=1)
+    second = s["make_line"](quote, line_number=2)
+
+    first_result = s["update_line"](first, employee.id)
+    assert first_result.employee_id == employee.id
+    assert first_result.status == "STAFFED"
+
+    with pytest.raises(EmployeeAlreadyAssignedError):
+        s["update_line"](second, employee.id)
+
+    db.expire_all()
+    first = db.get(QuoteLine, first.id)
+    second = db.get(QuoteLine, second.id)
+    assert first.employee_id == employee.id
+    assert first.status == "STAFFED"
+    assert second.employee_id is None
+    assert second.status == "UNSTAFFED"
+    assert registry_count(db, employee.id) == 1
+
+
+def test_unassign_preserves_permanent_mapping_and_allocates_fresh_provisional(
+    quote_line_scenario,
+):
+    s = quote_line_scenario
+    db = s["db"]
+    employee = s["make_employee"]("Unassign")
+    quote = s["make_quote"]()
+    permanent = s["make_position"](employee=employee, status="ISSUED")
+    original_provisional = s["make_position"](quote=quote)
+    line = s["make_line"](quote, position=original_provisional)
+
+    assigned = s["update_line"](line, employee.id)
+    assert assigned.position_acc_id == permanent.position_acc_id
+
+    unassigned = s["update_line"](assigned, None)
+
+    db.refresh(permanent)
+    db.refresh(original_provisional)
+    assert unassigned.employee_id is None
+    assert unassigned.resource_name is None
+    assert unassigned.status == "UNSTAFFED"
+    assert unassigned.position_type == "NEW"
+    assert unassigned.position_acc_id not in (
+        None,
+        permanent.position_acc_id,
+        original_provisional.position_acc_id,
+    )
+
+    fresh = db.scalar(
+        select(PositionRegistry).where(
+            PositionRegistry.position_acc_id == unassigned.position_acc_id
         )
-        db.add(employee)
-        db.flush()
-
-        # Give the employee an existing permanent ACC ID.
-        permanent_position = PositionRegistry(
-            position_acc_id=None,
-            employee_id=employee.id,
-            resource_name=employee.employee_name,
-            status="ISSUED",
-        )
-        db.add(permanent_position)
-        db.flush()
-
-        permanent_position.position_acc_id = (
-            f"ACC-{permanent_position.id:03d}"
-        )
-        db.flush()
-
-        permanent_acc_id = permanent_position.position_acc_id
-
-        role = db.scalar(
-            select(Role).where(Role.status == "ACTIVE").limit(1)
-        )
-        assert role is not None
-
-        # Create a draft quote.
-        quote = Quote(
-            quote_number=f"TEST-{uuid4().hex[:12]}",
-            status="DRAFT",
-        )
-        db.add(quote)
-        db.flush()
-
-        # Create a provisional position.
-        provisional = PositionRegistry(
-            position_acc_id=None,
-            employee_id=None,
-            resource_name=None,
-            status="PROVISIONAL",
-            originating_quote_id=quote.id,
-        )
-        db.add(provisional)
-        db.flush()
-
-        provisional.position_acc_id = (
-            f"ACC-{provisional.id:03d}"
-        )
-        db.flush()
-
-        original_position_acc_id = provisional.position_acc_id
-
-        # Create an unstaffed quote line.
-        line = QuoteLine(
-            quote_id=quote.id,
-            line_number=1,
-            position_type="NEW",
-            position_acc_id=original_position_acc_id,
-            employee_id=None,
-            resource_name=None,
-            role_id=role.id,
-            status="UNSTAFFED",
-        )
-        db.add(line)
-        db.flush()
-
-        line_id = line.id
-        employee_id = employee.id
-        quote_id = quote.id
-
-        # Act 1: assign the employee.
-        assigned_line = update_quote_line_employee(
-            db=db,
-            line_id=line_id,
-            employee_id=employee_id,
-        )
-
-        assert assigned_line.employee_id == employee_id
-        assert assigned_line.position_acc_id == permanent_acc_id
-        assert assigned_line.status == "STAFFED"
-
-        # Act 2: unassign the employee.
-        unassigned_line = update_quote_line_employee(
-            db=db,
-            line_id=line_id,
-            employee_id=None,
-        )
-
-        # Assert: quote line is unstaffed.
-        assert unassigned_line.employee_id is None
-        assert unassigned_line.resource_name is None
-        assert unassigned_line.status == "UNSTAFFED"
-        assert unassigned_line.position_type == "NEW"
-
-        # A fresh provisional position must be allocated.
-        assert unassigned_line.position_acc_id is not None
-        assert unassigned_line.position_acc_id != permanent_acc_id
-        assert unassigned_line.position_acc_id != original_position_acc_id
-
-        fresh_position = db.scalar(
-            select(PositionRegistry).where(
-                PositionRegistry.position_acc_id
-                == unassigned_line.position_acc_id
-            )
-        )
-
-        assert fresh_position is not None
-        assert fresh_position.employee_id is None
-        assert fresh_position.status == "PROVISIONAL"
-
-        # Permanent employee mapping must remain unchanged.
-        preserved_mapping = db.scalar(
-            select(PositionRegistry).where(
-                PositionRegistry.employee_id == employee_id
-            )
-        )
-
-        assert preserved_mapping is not None
-        assert preserved_mapping.position_acc_id == permanent_acc_id
-        assert preserved_mapping.status == "ISSUED"
-
-    finally:
-        # The service commits internally, so explicitly clean up
-        # only records created by this test.
-        db.rollback()
-
-        if quote is not None and employee is not None:
-            db.query(QuoteLine).filter(
-                QuoteLine.quote_id == quote.id
-            ).delete(synchronize_session=False)
-
-            db.flush()
-
-            db.query(PositionRegistry).filter(
-                (
-                    PositionRegistry.employee_id == employee.id
-                ) | (
-                    PositionRegistry.originating_quote_id == quote.id
-                )
-            ).delete(synchronize_session=False)
-
-            db.flush()
-
-            db.query(Quote).filter(
-                Quote.id == quote.id
-            ).delete(synchronize_session=False)
-
-            db.query(Employee).filter(
-                Employee.id == employee.id
-            ).delete(synchronize_session=False)
-
-            db.commit()
-
-def test_delete_quote_line_preserves_permanent_employee_mapping(db):
-    employee = None
-    quote = None
-
-    try:
-        # Arrange: create employee and permanent registry mapping.
-        employee = Employee(
-            acc_id=f"TEST-{uuid4().hex[:10]}",
-            employee_name="Deletion Test Employee",
-            status="ACTIVE",
-        )
-        db.add(employee)
-        db.flush()
-
-        permanent_position = PositionRegistry(
-            position_acc_id=None,
-            employee_id=employee.id,
-            resource_name=employee.employee_name,
-            status="ISSUED",
-        )
-        db.add(permanent_position)
-        db.flush()
-
-        permanent_position.position_acc_id = (
-            f"ACC-{permanent_position.id:03d}"
-        )
-        db.flush()
-
-        permanent_acc_id = permanent_position.position_acc_id
-
-        role = db.scalar(
-            select(Role).where(Role.status == "ACTIVE").limit(1)
-        )
-        assert role is not None
-
-        quote = Quote(
-            quote_number=f"TEST-{uuid4().hex[:12]}",
-            status="DRAFT",
-        )
-        db.add(quote)
-        db.flush()
-
-        provisional = PositionRegistry(
-            position_acc_id=None,
-            employee_id=None,
-            resource_name=None,
-            status="PROVISIONAL",
-            originating_quote_id=quote.id,
-        )
-        db.add(provisional)
-        db.flush()
-
-        provisional.position_acc_id = (
-            f"ACC-{provisional.id:03d}"
-        )
-        db.flush()
-
-        line = QuoteLine(
-            quote_id=quote.id,
-            line_number=1,
-            position_type="NEW",
-            position_acc_id=provisional.position_acc_id,
-            employee_id=None,
-            resource_name=None,
-            role_id=role.id,
-            status="UNSTAFFED",
-        )
-        db.add(line)
-        db.flush()
-
-        line_id = line.id
-        employee_id = employee.id
-        quote_id = quote.id
-        provisional_acc_id = provisional.position_acc_id
-
-        # Act 1: assign the employee.
-        assigned_line = update_quote_line_employee(
-            db=db,
-            line_id=line_id,
-            employee_id=employee_id,
-        )
-
-        assert assigned_line.position_acc_id == permanent_acc_id
-        assert assigned_line.status == "STAFFED"
-
-        # Act 2: delete the quote line.
-        result = delete_quote_line(
-            db=db,
-            line_id=line_id,
-        )
-
-        assert result is True
-
-        # Assert: quote line has been deleted.
-        deleted_line = db.get(QuoteLine, line_id)
-        assert deleted_line is None
-
-        # Permanent employee mapping must survive.
-        preserved_position = db.scalar(
-            select(PositionRegistry).where(
-                PositionRegistry.employee_id == employee_id
-            )
-        )
-
-        assert preserved_position is not None
-        assert preserved_position.position_acc_id == permanent_acc_id
-        assert preserved_position.status == "ISSUED"
-
-        # The original provisional position should be voided
-        # because it is no longer referenced or assigned.
-        old_provisional = db.scalar(
-            select(PositionRegistry).where(
-                PositionRegistry.position_acc_id == provisional_acc_id
-            )
-        )
-
-        assert old_provisional is not None
-        assert old_provisional.status == "VOID"
-
-    finally:
-        # delete_quote_line() commits internally.
-        # Explicitly remove only records created by this test.
-        db.rollback()
-
-        if quote is not None and employee is not None:
-            db.query(QuoteLine).filter(
-                QuoteLine.quote_id == quote.id
-            ).delete(synchronize_session=False)
-
-            db.flush()
-
-            db.query(PositionRegistry).filter(
-                (
-                    PositionRegistry.employee_id == employee.id
-                ) | (
-                    PositionRegistry.originating_quote_id == quote.id
-                )
-            ).delete(synchronize_session=False)
-
-            db.flush()
-
-            db.query(Quote).filter(
-                Quote.id == quote.id
-            ).delete(synchronize_session=False)
-
-            db.query(Employee).filter(
-                Employee.id == employee.id
-            ).delete(synchronize_session=False)
-
-            db.commit()
-
-def test_shared_provisional_position_is_voided_only_after_last_reference(db):
-    quote = None
-
-    try:
-        # Arrange: create a draft quote.
-        quote = Quote(
-            quote_number=f"TEST-{uuid4().hex[:12]}",
-            status="DRAFT",
-        )
-        db.add(quote)
-        db.flush()
-
-        role = db.scalar(
-            select(Role).where(Role.status == "ACTIVE").limit(1)
-        )
-        assert role is not None
-
-        # Create one provisional position.
-        position = PositionRegistry(
-            position_acc_id=None,
-            employee_id=None,
-            resource_name=None,
-            status="PROVISIONAL",
-            originating_quote_id=quote.id,
-        )
-        db.add(position)
-        db.flush()
-
-        position.position_acc_id = f"ACC-{position.id:03d}"
-        db.flush()
-
-        shared_acc_id = position.position_acc_id
-
-        # Create two quote lines referencing the same position.
-        first_line = QuoteLine(
-            quote_id=quote.id,
-            line_number=1,
-            position_type="NEW",
-            position_acc_id=shared_acc_id,
-            role_id=role.id,
-            status="UNSTAFFED",
-        )
-
-        second_line = QuoteLine(
-            quote_id=quote.id,
-            line_number=2,
-            position_type="NEW",
-            position_acc_id=shared_acc_id,
-            role_id=role.id,
-            status="UNSTAFFED",
-        )
-
-        db.add_all([first_line, second_line])
-        db.flush()
-
-        first_line_id = first_line.id
-        second_line_id = second_line.id
-        quote_id = quote.id
-
-        # Act 1: delete the first quote line.
-        delete_quote_line(db=db, line_id=first_line_id)
-
-        # Assert: position must remain PROVISIONAL because
-        # the second quote line still references it.
-        db.refresh(position)
-        assert position.status == "PROVISIONAL"
-
-        remaining_line = db.get(QuoteLine, second_line_id)
-        assert remaining_line is not None
-        assert remaining_line.position_acc_id == shared_acc_id
-
-        # Act 2: delete the second (last referencing) line.
-        delete_quote_line(db=db, line_id=second_line_id)
-
-        # Assert: position should now become VOID.
-        db.refresh(position)
-        assert position.status == "VOID"
-
-    finally:
-        # delete_quote_line commits internally.
-        # Clean up only records created by this test.
-        db.rollback()
-
-        if quote is not None:
-            db.query(QuoteLine).filter(
-                QuoteLine.quote_id == quote.id
-            ).delete(synchronize_session=False)
-
-            db.flush()
-
-            db.query(PositionRegistry).filter(
-                PositionRegistry.originating_quote_id == quote.id
-            ).delete(synchronize_session=False)
-
-            db.flush()
-
-            db.query(Quote).filter(
-                Quote.id == quote.id
-            ).delete(synchronize_session=False)
-
-            db.commit()
+    )
+    assert fresh is not None
+    assert fresh.employee_id is None
+    assert fresh.status == "PROVISIONAL"
+    assert permanent.employee_id == employee.id
+    assert permanent.status == "ISSUED"
+    assert original_provisional.status == "VOID"
+    assert registry_count(db, employee.id) == 1
+
+
+def test_delete_quote_line_preserves_permanent_employee_mapping(quote_line_scenario):
+    s = quote_line_scenario
+    db = s["db"]
+    employee = s["make_employee"]("Delete")
+    quote = s["make_quote"]()
+    permanent = s["make_position"](employee=employee, status="ISSUED")
+    provisional = s["make_position"](quote=quote)
+    line = s["make_line"](quote, position=provisional)
+    line_id = line.id
+
+    assigned = s["update_line"](line, employee.id)
+    assert assigned.position_acc_id == permanent.position_acc_id
+
+    assert quote_line_service.delete_quote_line(db=db, line_id=line_id) is True
+    assert db.get(QuoteLine, line_id) is None
+
+    db.refresh(permanent)
+    db.refresh(provisional)
+    assert permanent.employee_id == employee.id
+    assert permanent.status == "ISSUED"
+    assert provisional.status == "VOID"
+    assert registry_count(db, employee.id) == 1
+
+
+def test_shared_provisional_is_voided_only_after_last_line_reference(
+    quote_line_scenario,
+):
+    s = quote_line_scenario
+    db = s["db"]
+    quote = s["make_quote"]()
+    shared = s["make_position"](quote=quote)
+    first = s["make_line"](quote, line_number=1, position=shared)
+    second = s["make_line"](quote, line_number=2, position=shared)
+    first_id, second_id = first.id, second.id
+    shared_acc_id = shared.position_acc_id
+
+    assert quote_line_service.delete_quote_line(db=db, line_id=first_id) is True
+    db.refresh(shared)
+    remaining = db.get(QuoteLine, second_id)
+    assert shared.status == "PROVISIONAL"
+    assert remaining is not None
+    assert remaining.position_acc_id == shared_acc_id
+
+    assert quote_line_service.delete_quote_line(db=db, line_id=second_id) is True
+    db.refresh(shared)
+    assert shared.status == "VOID"
+
+
+def test_update_refreshes_effort_and_billing_snapshot(quote_line_scenario):
+    s = quote_line_scenario
+    quote = s["make_quote"]()
+    line = s["make_line"](quote)
+
+    result = s["update_line"](line, None)
+
+    assert result.start_date == START_DATE
+    assert result.end_date == END_DATE
+    assert result.effort_hours is not None
+    assert result.monthly_working_hours is not None
+    assert result.bill_rate == TEST_BILL_RATE
+    assert result.billing_amount == TEST_BILLING_AMOUNT
+
+
+def test_failed_assignment_rolls_back_quote_line_update(quote_line_scenario):
+    s = quote_line_scenario
+    db = s["db"]
+    employee = s["make_employee"]("Atomicity")
+    quote = s["make_quote"]()
+    first = s["make_line"](quote, line_number=1)
+    second = s["make_line"](quote, line_number=2)
+
+    s["update_line"](first, employee.id)
+    # Establish a committed baseline before testing rollback.
+    second.bill_rate = Decimal("42.0000")
+    second.billing_amount = Decimal("4200.00")
+    db.commit()
+
+    # Reload the persisted baseline.
+    db.refresh(second)
+
+    original_values = (
+        second.role_id,
+        second.business_section_id,
+        second.tier_id,
+        second.geo_location_id,
+        second.start_date,
+        second.end_date,
+        second.bill_rate,
+        second.billing_amount,
+    )
+    with pytest.raises(EmployeeAlreadyAssignedError):
+        s["update_line"](second, employee.id)
+
+    db.expire_all()
+    second = db.get(QuoteLine, second.id)
+    assert second.employee_id is None
+    assert (
+        second.role_id,
+        second.business_section_id,
+        second.tier_id,
+        second.geo_location_id,
+        second.start_date,
+        second.end_date,
+        second.bill_rate,
+        second.billing_amount,
+    ) == original_values

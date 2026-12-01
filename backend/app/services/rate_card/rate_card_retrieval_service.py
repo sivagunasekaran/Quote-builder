@@ -41,6 +41,11 @@ def get_rate_card(
             "Geography ID must be positive."
         )
 
+    if tier_id is None:
+        raise InvalidRateCardRequestError(
+            "Tier ID is required."
+        )
+    
     if tier_id <= 0:
         raise InvalidRateCardRequestError(
             "Tier ID must be positive."
