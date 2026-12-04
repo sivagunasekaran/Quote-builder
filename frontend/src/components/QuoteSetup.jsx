@@ -9,6 +9,19 @@ const defaultStart = [
 ].join("-");
 const defaultEnd = `${defaultYear}-12-31`;
 
+function nextQuoteNumber(year, quotes) {
+  const existing = new Set(quotes.map((savedQuote) => savedQuote.quote_number));
+  let sequence = 1;
+  let candidate;
+
+  do {
+    candidate = `ART-${year}-${String(sequence).padStart(3, "0")}`;
+    sequence += 1;
+  } while (existing.has(candidate));
+
+  return candidate;
+}
+
 export default function QuoteSetup({
   quote,
   quotes,
@@ -19,7 +32,7 @@ export default function QuoteSetup({
   busy,
   loading,
 }) {
-  const [quoteNumber, setQuoteNumber] = useState(`ART-${defaultYear}-001`);
+  const [quoteNumber, setQuoteNumber] = useState("");
   const [customerName, setCustomerName] = useState("Empower Retirement");
   const [deliveryLead, setDeliveryLead] = useState("");
   const [startDate, setStartDate] = useState(defaultStart);
@@ -28,10 +41,12 @@ export default function QuoteSetup({
   const [budget, setBudget] = useState("");
   const [existingQuote, setExistingQuote] = useState("");
 
+  const suggestedQuoteNumber = nextQuoteNumber(defaultYear, quotes);
+
   async function submit(event) {
     event.preventDefault();
     await onCreate({
-      quote_number: quoteNumber.trim(),
+      quote_number: (quoteNumber || suggestedQuoteNumber).trim(),
       customer_name: customerName.trim() || null,
       delivery_lead: deliveryLead.trim() || null,
       start_date: startDate || null,
@@ -122,7 +137,7 @@ export default function QuoteSetup({
                   id="quote-number"
                   required
                   maxLength={50}
-                  value={quoteNumber}
+                  value={quoteNumber || suggestedQuoteNumber}
                   onChange={(event) => setQuoteNumber(event.target.value)}
                 />
               </div>

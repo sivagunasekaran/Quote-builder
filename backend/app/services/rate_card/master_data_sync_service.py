@@ -37,10 +37,13 @@ def preview_missing_roles(
 def create_missing_roles(
     db: Session,
     missing_roles: list[str],
+    *,
+    commit: bool = True,
 ) -> int:
     """
-    Insert missing roles atomically.
-    Does not modify existing role records.
+    Insert missing roles without modifying existing records.
+
+    Set commit=False when the caller must commit roles with related data.
     """
 
     if not missing_roles:
@@ -73,7 +76,8 @@ def create_missing_roles(
             inserted_count += 1
 
         db.flush()
-        db.commit()
+        if commit:
+            db.commit()
 
         return inserted_count
 

@@ -31,6 +31,7 @@ export default function LineItems({
   tiers,
   geoLocations,
   businessSections,
+  rateCards = [],
   selectedBusinessSection,
   defaultBusinessSectionId,
   onAdd,
@@ -65,8 +66,9 @@ export default function LineItems({
         field,
       ) &&
       updated.role_id &&
-      updated.tier_id &&
       updated.geo_location_id &&
+      (!sectionSupportsTiers(updated.business_section_id) ||
+        updated.tier_id) &&
       quote?.rate_card_year
     ) {
       onRatePreview(updated).then((rateCard) => {
@@ -89,14 +91,22 @@ export default function LineItems({
   }
 
   function addPosition() {
-    if (!defaultSection || !roles.length || !geoLocations.length) return;
-    const firstTier = tiers.find((tier) => tier.tier_name === "Standard")
-      || tiers[0];
+    if (!roles.length || !geoLocations.length || !rateCards.length) return;
+    const defaultRateCard =
+      rateCards.find(
+        (rateCard) =>
+          rateCard.business_section_id === defaultSection?.id,
+      ) || rateCards[0];
+    const rateCardSection = businessSections.find(
+      (section) => section.id === defaultRateCard.business_section_id,
+    );
     onAdd({
-      role_id: roles[0].id,
-      business_section_id: defaultSection.id,
-      geo_location_id: geoLocations[0].id,
-      tier_id: defaultSection.supports_tiers ? firstTier?.id : null,
+      role_id: defaultRateCard.role_id,
+      business_section_id: defaultRateCard.business_section_id,
+      geo_location_id: defaultRateCard.geo_location_id,
+      tier_id: rateCardSection?.supports_tiers
+        ? defaultRateCard.tier_id
+        : null,
       employee_id: null,
       start_date: quote.start_date,
       end_date: quote.end_date,
@@ -122,7 +132,8 @@ export default function LineItems({
             !quote?.rate_card_year ||
             !roles.length ||
             !geoLocations.length ||
-            !businessSections.length
+            !businessSections.length ||
+            !rateCards.length
           }
         >
           + Add position
@@ -378,6 +389,14 @@ export default function LineItems({
             <p className="note line-note">
               This draft needs start/end dates and a rate-card year before
               positions can be added.
+            </p>
+          )}
+        {quote &&
+          editable &&
+          quote.rate_card_year &&
+          rateCards.length === 0 && (
+            <p className="note line-note">
+              No rate cards are configured for {quote.rate_card_year}.
             </p>
           )}
       </div>

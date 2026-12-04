@@ -445,13 +445,13 @@ def create_quote_line(
         # --------------------------------------------------
         # 6. Calculate billing
         # --------------------------------------------------
-        bill_rate, billing_amount = calculate_quote_line_billing(
+        bill_rate, billing_amount = calculate_quote_line_amount(
             db=db,
+            quote=quote,
             business_section_id=business_section_id,
             role_id=role_id,
             geo_location_id=geo_location_id,
             tier_id=resolved_tier.id,
-            year=quote.rate_card_year,
             effort_hours=effort_hours,
         )
 

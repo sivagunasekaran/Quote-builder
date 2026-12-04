@@ -15,12 +15,6 @@ from app.services.quote.quote_details_service import (
     get_quote_details,
     QuoteNotFoundError,
 )
-from app.schemas.quote.quote_details import QuoteDetailsResponse
-
-from app.services.quote.quote_details_service import (
-    get_quote_details,
-    QuoteNotFoundError,
-)
 
 from app.services.quote.quote_service import send_quote
 

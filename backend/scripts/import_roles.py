@@ -19,7 +19,7 @@ def import_roles_from_excel(
     New records receive status ACTIVE.
     Existing roles are skipped.
     """
-
+    excel_path = r"C:\Users\nikhita.sanaboina\Desktop\Quote-builder\backend\Dummy-Accenture Rate Card 2025.xlsx"
     file_path = Path(excel_path)
 
     if not file_path.exists():
@@ -27,7 +27,7 @@ def import_roles_from_excel(
 
     # Read Excel
     df = pd.read_excel(file_path, sheet_name=sheet_name)
-
+    print (df.columns)
     # Normalize column headers
     df.columns = df.columns.astype(str).str.strip()
 
@@ -92,8 +92,7 @@ def import_roles_from_excel(
 if __name__ == "__main__":
 
     EXCEL_PATH = (
-        r"C:\Users\siva.gunasekaran\OneDrive - Accenture\Desktop"
-        r"\empower-quote-builder\backend\Dummy-Accenture Rate Card 2025.xlsx"
+        r"C:\Users\nikhita.sanaboina\Desktop\Quote-builder\backend\Dummy-Accenture Rate Card 2025.xlsx"
     )
 
     db = SessionLocal()

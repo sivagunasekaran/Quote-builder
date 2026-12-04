@@ -69,6 +69,8 @@ export const api = {
   listGeoLocations: () => request("/master-data/geo-locations"),
   listBusinessSections: () =>
     request("/master-data/business-sections"),
+  listRateCards: (year) =>
+    request(`/rate-cards/available?year=${encodeURIComponent(year)}`),
   getRateCard: ({
     businessSectionId,
     roleId,
@@ -77,12 +79,14 @@ export const api = {
     year,
   }) => {
     const params = new URLSearchParams({
-      business_section_id: businessSectionId,
-      role_id: roleId,
-      geo_location_id: geoLocationId,
-      tier_id: tierId,
-      year,
+      business_section_id: String(businessSectionId),
+      role_id: String(roleId),
+      geo_location_id: String(geoLocationId),
+      year: String(year),
     });
+    if (tierId != null && tierId !== "") {
+      params.set("tier_id", String(tierId));
+    }
     return request(`/rate-cards?${params}`);
   },
 };

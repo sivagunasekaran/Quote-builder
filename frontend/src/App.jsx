@@ -32,6 +32,7 @@ export default function App() {
     tiers: [],
     geoLocations: [],
     businessSections: [],
+    rateCards: [],
   });
   const [activeQuote, setActiveQuote] = useState(null);
   const [lines, setLines] = useState([]);
@@ -53,6 +54,12 @@ export default function App() {
     const quotes = await api.listQuotes();
     setCatalog((current) => ({ ...current, quotes }));
     return quotes;
+  }, []);
+
+  const refreshRateCards = useCallback(async (year) => {
+    const rateCards = await api.listRateCards(year);
+    setCatalog((current) => ({ ...current, rateCards }));
+    return rateCards;
   }, []);
 
   useEffect(() => {
@@ -87,6 +94,7 @@ export default function App() {
               (location) => location.status === "ACTIVE",
             ),
             businessSections,
+            rateCards: [],
           });
           setConnected(true);
         },
@@ -112,7 +120,10 @@ export default function App() {
       setActiveQuote(quote);
       setLines([]);
       setLineRevision((revision) => revision + 1);
-      await refreshQuotes();
+      await Promise.all([
+        refreshQuotes(),
+        refreshRateCards(quote.rate_card_year),
+      ]);
       setNotice(`Draft ${quote.quote_number} created.`);
       return quote;
     } catch (createError) {
@@ -129,9 +140,10 @@ export default function App() {
     setError("");
     setNotice("");
     try {
-      const [quote, quoteLines] = await Promise.all([
-        api.getQuote(quoteNumber),
+      const quote = await api.getQuote(quoteNumber);
+      const [quoteLines] = await Promise.all([
         api.listQuoteLines(quoteNumber),
+        refreshRateCards(quote.rate_card_year),
       ]);
       setActiveQuote(quote);
       setLines(quoteLines);
@@ -307,6 +319,7 @@ export default function App() {
             tiers={catalog.tiers}
             geoLocations={catalog.geoLocations}
             businessSections={businessSections}
+            rateCards={catalog.rateCards}
             selectedBusinessSection={selectedBusinessSection}
             defaultBusinessSectionId={
               selectedBusinessSection?.id || BUSINESS_SECTION_ID

@@ -18,6 +18,10 @@ from app.services.rate_card.rate_card_mapping_service import (
 from app.services.rate_card.rate_card_import_service import (
     create_rate_cards,
 )
+from app.services.rate_card.master_data_sync_service import (
+    create_missing_roles,
+    preview_missing_roles,
+)
 
 
 def main():
@@ -42,6 +46,22 @@ def main():
     db = SessionLocal()
 
     try:
+        existing_count = db.query(RateCard).count()
+
+        if existing_count != 0:
+            raise ValueError(
+                f"Expected an empty rate_cards table, "
+                f"found {existing_count} records. "
+                "Review existing data before importing."
+            )
+
+        missing_roles = preview_missing_roles(db, records)
+        inserted_roles = create_missing_roles(
+            db,
+            missing_roles,
+            commit=False,
+        )
+
         preview = build_rate_card_mapping_preview(
             db,
             records,
@@ -61,16 +81,6 @@ def main():
                 "Import cancelled."
             )
 
-        # Confirm database is empty for this initial import.
-        existing_count = db.query(RateCard).count()
-
-        if existing_count != 0:
-            raise ValueError(
-                f"Expected an empty rate_cards table, "
-                f"found {existing_count} records. "
-                "Review existing data before importing."
-            )
-
         result = create_rate_cards(
             db,
             preview["mapped_data"],
@@ -78,6 +88,7 @@ def main():
 
         print("\nIMPORT RESULT")
         print(result)
+        print("Roles inserted:", inserted_roles)
 
         final_count = db.query(RateCard).count()
 
@@ -87,6 +98,10 @@ def main():
             raise RuntimeError(
                 f"Expected 414 records, found {final_count}"
             )
+
+    except Exception:
+        db.rollback()
+        raise
 
     finally:
         db.close()

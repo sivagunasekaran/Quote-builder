@@ -11,7 +11,8 @@ Open two PowerShell terminals from the repository root.
 ### Terminal 1: API
 
 ```powershell
-.\venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --reload --host 127.0.0.1 --port 8000
+Set-Location backend
+.\venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
 The API health check is at <http://127.0.0.1:8000/health>; interactive API
@@ -39,3 +40,11 @@ npm run build
 The UI loads quotes, roles, employees, tiers, geographies, and business
 sections from the API. Quote-line effort and billing are calculated by the
 backend using the selected quote dates and rate-card year.
+
+To proxy the frontend to an API on another local port, set
+`VITE_API_PROXY_TARGET` before starting Vite, for example:
+
+```powershell
+$env:VITE_API_PROXY_TARGET = "http://127.0.0.1:8001"
+npm run dev -- --host 127.0.0.1
+```

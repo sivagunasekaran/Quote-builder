@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
+from app.models.rate_card.rate_card import RateCard
 from app.models.quote.tier import Tier
 from app.schemas.rate_card.rate_card_schema import RateCardResponse
 from app.services.rate_card.rate_card_retrieval_service import (
@@ -14,6 +15,28 @@ from app.services.rate_card.rate_card_retrieval_service import (
 
 
 router = APIRouter()
+
+
+@router.get(
+    "/available",
+    response_model=list[RateCardResponse],
+    status_code=status.HTTP_200_OK,
+)
+def list_available_rate_cards(
+    year: int = Query(..., ge=2000, le=2100),
+    db: Session = Depends(get_db),
+):
+    return (
+        db.query(RateCard)
+        .filter(RateCard.year == year)
+        .order_by(
+            RateCard.business_section_id,
+            RateCard.role_id,
+            RateCard.geo_location_id,
+            RateCard.tier_id,
+        )
+        .all()
+    )
 
 
 @router.get(
