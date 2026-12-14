@@ -377,6 +377,41 @@ aside {
   text-align: right;
 }
 
+.editable-number-cell {
+  display: flex;
+  min-width: 72px;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+}
+
+.lines .editable-number-cell input {
+  min-width: 64px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.calc-chip {
+  padding: 2px 5px;
+  border: 0;
+  border-radius: 2px;
+  background: #fff3d6;
+  color: #8a5a00;
+  cursor: pointer;
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.calc-chip:hover:not(:disabled) {
+  background: #ffe5a8;
+}
+
+.calc-chip:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
 .lines .acc {
   color: #1766a5;
   font-weight: 600;

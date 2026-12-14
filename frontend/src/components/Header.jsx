@@ -6,7 +6,7 @@ function Header({ connected, loading }) {
         <div className="brand">
           <h1>Quote Builder</h1>
           <span className="acct">
-            Empower Retirement · Schedule 5
+            
           </span>
         </div>
 

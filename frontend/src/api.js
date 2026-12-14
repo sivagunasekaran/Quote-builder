@@ -49,6 +49,11 @@ export const api = {
     request(`/quotes/${encodeURIComponent(quoteNumber)}/details`),
   listQuoteLines: (quoteNumber) =>
     request(`/quotes/${encodeURIComponent(quoteNumber)}/lines`),
+  previewQuoteLine: (quoteNumber, payload) =>
+    request(
+      `/quotes/${encodeURIComponent(quoteNumber)}/lines/preview`,
+      json("POST", payload),
+    ),
   createQuoteLine: (quoteNumber, payload) =>
     request(
       `/quotes/${encodeURIComponent(quoteNumber)}/lines`,

@@ -8,7 +8,31 @@ const money = (value) =>
         maximumFractionDigits: 2,
       })}`;
 
+const isAdjusted = (value, calculatedValue) =>
+  value !== "" &&
+  calculatedValue != null &&
+  Number.isFinite(Number(value)) &&
+  Number(value) !== Number(calculatedValue);
+
+const isPositiveNumber = (value) =>
+  value !== "" && Number.isFinite(Number(value)) && Number(value) > 0;
+
+const calculateBillingPreview = (hours, rate) => {
+  if (!isPositiveNumber(hours) || !isPositiveNumber(rate)) return null;
+  const amount = Number(hours) * Number(rate);
+  return Math.round((amount + Number.EPSILON) * 100) / 100;
+};
+
+const rowBillingAmount = (row) =>
+  row.previewBillingAmount !== undefined
+    ? row.previewBillingAmount
+    : row.billing_amount;
+
 function rowFromLine(line, businessSectionId) {
+  const calculatedEffortHours =
+    line.calculated_effort_hours ?? line.effort_hours;
+  const calculatedBillRate = line.calculated_bill_rate ?? line.bill_rate;
+
   return {
     ...line,
     business_section_id: line.business_section_id || businessSectionId,
@@ -18,7 +42,11 @@ function rowFromLine(line, businessSectionId) {
       ? String(line.geo_location_id)
       : "",
     employee_id: line.employee_id ? String(line.employee_id) : "",
-    previewRate: null,
+    calculated_effort_hours: calculatedEffortHours,
+    calculated_bill_rate: calculatedBillRate,
+    editEffortHours:
+      line.effort_hours == null ? "" : String(line.effort_hours),
+    editBillRate: line.bill_rate == null ? "" : String(line.bill_rate),
     dirty: false,
   };
 }
@@ -36,7 +64,7 @@ export default function LineItems({
   onAdd,
   onSave,
   onDelete,
-  onRatePreview,
+  onCalculationPreview,
   busy,
 }) {
   const [rows, setRows] = useState([]);
@@ -49,9 +77,17 @@ export default function LineItems({
 
   function updateRow(index, field, value) {
     const updated = { ...displayedRows[index], [field]: value, dirty: true };
-    if (field === "business_section_id" && !sectionSupportsTiers(value)) {
-      updated.tier_id = "";
-    }
+    const needsCalculationPreview = [
+      "role_id",
+      "tier_id",
+      "geo_location_id",
+      "start_date",
+      "end_date",
+    ].includes(field);
+    updated.calculationPending = needsCalculationPreview;
+    updated.previewBillingAmount = needsCalculationPreview
+      ? null
+      : calculateBillingPreview(updated.editEffortHours, updated.editBillRate);
 
     setRows((current) => {
       const source = current.length > 0 ? current : initialRows;
@@ -60,32 +96,80 @@ export default function LineItems({
       );
     });
 
-    if (
-      ["role_id", "tier_id", "geo_location_id", "business_section_id"].includes(
-        field,
-      ) &&
-      updated.role_id &&
-      updated.tier_id &&
-      updated.geo_location_id &&
-      quote?.rate_card_year
-    ) {
-      onRatePreview(updated).then((rateCard) => {
-        if (!rateCard) return;
+    if (needsCalculationPreview) {
+      const previewSelection = {
+        ...updated,
+        effort_hours: isAdjusted(
+          updated.editEffortHours,
+          updated.calculated_effort_hours,
+        )
+          ? Number(updated.editEffortHours)
+          : null,
+        bill_rate: isAdjusted(
+          updated.editBillRate,
+          updated.calculated_bill_rate,
+        )
+          ? Number(updated.editBillRate)
+          : null,
+      };
+
+      onCalculationPreview(previewSelection).then((calculation) => {
         setRows((current) =>
-          current.map((row, rowIndex) =>
-            rowIndex === index
-              ? { ...row, previewRate: rateCard.bill_rate }
-              : row,
-          ),
+          current.map((row, rowIndex) => {
+            if (
+              rowIndex !== index ||
+              String(row.role_id) !== String(updated.role_id) ||
+              String(row.tier_id) !== String(updated.tier_id) ||
+              String(row.geo_location_id) !==
+                String(updated.geo_location_id) ||
+              String(row.business_section_id) !==
+                String(updated.business_section_id) ||
+              row.start_date !== updated.start_date ||
+              row.end_date !== updated.end_date
+            ) {
+              return row;
+            }
+
+            if (!calculation) {
+              return {
+                ...row,
+                calculationPending: false,
+                previewBillingAmount: null,
+              };
+            }
+
+            const hasCustomHours = isAdjusted(
+              row.editEffortHours,
+              row.calculated_effort_hours,
+            );
+            const hasCustomRate = isAdjusted(
+              row.editBillRate,
+              row.calculated_bill_rate,
+            );
+            const editEffortHours = hasCustomHours
+              ? row.editEffortHours
+              : String(calculation.effort_hours);
+            const editBillRate = hasCustomRate
+              ? row.editBillRate
+              : String(calculation.bill_rate);
+
+            return {
+              ...row,
+              calculated_effort_hours:
+                calculation.calculated_effort_hours,
+              calculated_bill_rate: calculation.calculated_bill_rate,
+              editEffortHours,
+              editBillRate,
+              calculationPending: false,
+              previewBillingAmount:
+                hasCustomHours || hasCustomRate
+                  ? calculateBillingPreview(editEffortHours, editBillRate)
+                  : calculation.billing_amount,
+            };
+          }),
         );
       });
     }
-  }
-
-  function sectionSupportsTiers(sectionId) {
-    return businessSections.find(
-      (section) => section.id === Number(sectionId),
-    )?.supports_tiers;
   }
 
   function addPosition() {
@@ -103,7 +187,7 @@ export default function LineItems({
     });
   }
 
-  const columns = 12;
+  const columns = 11;
 
   return (
     <section className="panel">
@@ -141,7 +225,6 @@ export default function LineItems({
                 <thead>
                   <tr>
                     <th>ACC ID</th>
-                    <th>Business section</th>
                     <th>Role</th>
                     <th>Tier</th>
                     <th>Geo</th>
@@ -174,33 +257,6 @@ export default function LineItems({
                           <td className="acc">
                             {row.position_acc_id || `Line ${row.line_number}`}
                             <span className="line-status">{row.status}</span>
-                          </td>
-                          <td>
-                            <select
-                              value={row.business_section_id || ""}
-                              disabled={!editable || busy}
-                              onChange={(event) =>
-                                updateRow(
-                                  index,
-                                  "business_section_id",
-                                  Number(event.target.value),
-                                )
-                              }
-                            >
-                              {businessSections.map((item) => (
-                                <option key={item.id} value={item.id}>
-                                  {item.section_name}
-                                </option>
-                              ))}
-                              {!section && (
-                                <option
-                                  value={row.business_section_id}
-                                  disabled
-                                >
-                                  Unknown section ({row.business_section_id})
-                                </option>
-                              )}
-                            </select>
                           </td>
                           <td>
                             <select
@@ -301,25 +357,109 @@ export default function LineItems({
                             />
                           </td>
                           <td className="num-cell r">
-                            {row.effort_hours ?? "—"}
-                            {row.dirty && row.effort_hours != null && " *"}
+                            <div className="editable-number-cell">
+                              <input
+                                type="number"
+                                min="0.01"
+                                step="0.01"
+                                value={row.editEffortHours}
+                                aria-label={`Hours for ${row.position_acc_id || `line ${row.line_number}`}`}
+                                disabled={!editable || busy}
+                                onChange={(event) =>
+                                  updateRow(
+                                    index,
+                                    "editEffortHours",
+                                    event.target.value,
+                                  )
+                                }
+                              />
+                              {isAdjusted(
+                                row.editEffortHours,
+                                row.calculated_effort_hours,
+                              ) && (
+                                <button
+                                  type="button"
+                                  className="calc-chip"
+                                  title="Click to use the calculated hours"
+                                  aria-label={`Reset hours to ${row.calculated_effort_hours}`}
+                                  disabled={!editable || busy}
+                                  onClick={() =>
+                                    updateRow(
+                                      index,
+                                      "editEffortHours",
+                                      String(row.calculated_effort_hours),
+                                    )
+                                  }
+                                >
+                                  CALC {row.calculated_effort_hours}
+                                </button>
+                              )}
+                            </div>
                           </td>
                           <td className="num-cell r">
-                            {money(row.previewRate ?? row.bill_rate)}
+                            <div className="editable-number-cell">
+                              <input
+                                type="number"
+                                min="0.01"
+                                step="0.0001"
+                                value={row.editBillRate}
+                                aria-label={`Rate for ${row.position_acc_id || `line ${row.line_number}`}`}
+                                disabled={!editable || busy}
+                                onChange={(event) =>
+                                  updateRow(
+                                    index,
+                                    "editBillRate",
+                                    event.target.value,
+                                  )
+                                }
+                              />
+                              {isAdjusted(
+                                row.editBillRate,
+                                row.calculated_bill_rate,
+                              ) && (
+                                <button
+                                  type="button"
+                                  className="calc-chip"
+                                  title="Click to use the calculated rate"
+                                  aria-label={`Reset rate to ${row.calculated_bill_rate}`}
+                                  disabled={!editable || busy}
+                                  onClick={() =>
+                                    updateRow(
+                                      index,
+                                      "editBillRate",
+                                      String(row.calculated_bill_rate),
+                                    )
+                                  }
+                                >
+                                  CARD{" "}
+                                  {Number(row.calculated_bill_rate).toFixed(2)}
+                                </button>
+                              )}
+                            </div>
                           </td>
                           <td className="num-cell r bill">
-                            {row.dirty ? "Save to recalculate" : money(row.billing_amount)}
+                            {row.calculationPending
+                              ? "Calculating…"
+                              : money(rowBillingAmount(row))}
                           </td>
                           <td>
                             <div className="line-actions">
                               <button
                                 type="button"
                                 className="btn sm"
-                                disabled={!editable || busy || !row.dirty}
+                                disabled={
+                                  !editable ||
+                                  busy ||
+                                  row.calculationPending ||
+                                  !row.dirty ||
+                                  !isPositiveNumber(row.editEffortHours) ||
+                                  !isPositiveNumber(row.editBillRate)
+                                }
                                 onClick={() =>
                                   onSave(row.id, {
                                     ...row,
-                                    bill_rate: row.previewRate ?? row.bill_rate,
+                                    effort_hours: Number(row.editEffortHours),
+                                    bill_rate: Number(row.editBillRate),
                                   })
                                 }
                               >
@@ -353,19 +493,27 @@ export default function LineItems({
               <span className="lbl">Grand total</span>
               <span className="sub">{lines.length} positions</span>
               <span className="val">
-                {money(
-                  lines.reduce(
-                    (total, line) =>
-                      total + Number(line.billing_amount || 0),
-                    0,
-                  ),
-                )}
+                {displayedRows.some((row) => row.calculationPending)
+                  ? "Calculating…"
+                  : displayedRows.some(
+                        (row) =>
+                          row.previewBillingAmount === null &&
+                          row.dirty,
+                      )
+                    ? "—"
+                    : money(
+                        displayedRows.reduce(
+                          (total, row) =>
+                            total + Number(rowBillingAmount(row) || 0),
+                          0,
+                        ),
+                      )}
               </span>
             </div>
             {displayedRows.some((row) => row.dirty) && (
               <p className="note line-note">
-                * Saved effort is shown until you save; saving recalculates
-                effort and billings on the server.
+                * Hours, rates, and selection changes update billing live. Save
+                to persist your changes.
               </p>
             )}
           </>

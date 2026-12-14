@@ -55,7 +55,7 @@ export default function QuoteSetup({
             onClick={onNew}
             disabled={busy || loading}
           >
-            New draft
+            HOME
           </button>
         )}
       </div>

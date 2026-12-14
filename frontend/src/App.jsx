@@ -21,6 +21,18 @@ function linePayload(line, businessSectionId) {
     employee_id: line.employee_id ? Number(line.employee_id) : null,
     start_date: line.start_date || null,
     end_date: line.end_date || null,
+    ...(line.effort_hours !== undefined
+      ? { effort_hours: line.effort_hours }
+      : {}),
+    ...(line.bill_rate !== undefined ? { bill_rate: line.bill_rate } : {}),
+  };
+}
+
+function lineUpdatePayload(line, businessSectionId) {
+  return {
+    ...linePayload(line, businessSectionId),
+    effort_hours: Number(line.editEffortHours ?? line.effort_hours),
+    bill_rate: Number(line.editBillRate ?? line.bill_rate),
   };
 }
 
@@ -176,7 +188,7 @@ export default function App() {
     try {
       const updated = await api.updateQuoteLine(
         lineId,
-        linePayload(values, BUSINESS_SECTION_ID),
+        lineUpdatePayload(values, BUSINESS_SECTION_ID),
       );
       setLines((current) =>
         current.map((line) => (line.id === lineId ? updated : line)),
@@ -206,19 +218,15 @@ export default function App() {
     }
   }
 
-  async function previewRate(selection) {
+  async function previewCalculation(selection) {
     setError("");
     try {
-      return await api.getRateCard({
-        ...selection,
-        businessSectionId: selection.business_section_id,
-        roleId: selection.role_id,
-        geoLocationId: selection.geo_location_id,
-        tierId: selection.tier_id,
-        year: activeQuote?.rate_card_year,
-      });
-    } catch (rateError) {
-      setError(`Rate lookup failed: ${rateError.message}`);
+      return await api.previewQuoteLine(
+        activeQuote.quote_number,
+        linePayload(selection, BUSINESS_SECTION_ID),
+      );
+    } catch (previewError) {
+      setError(`Calculation preview failed: ${previewError.message}`);
       return null;
     }
   }
@@ -314,7 +322,7 @@ export default function App() {
             onAdd={addLine}
             onSave={saveLine}
             onDelete={deleteLine}
-            onRatePreview={previewRate}
+            onCalculationPreview={previewCalculation}
             busy={busy || loading}
           />
 
@@ -324,7 +332,6 @@ export default function App() {
             roles={catalog.roles}
             employees={catalog.employees}
             geoLocations={catalog.geoLocations}
-            businessSections={businessSections}
           />
         </main>
 

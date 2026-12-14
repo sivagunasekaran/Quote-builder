@@ -31,7 +31,6 @@ function buildTable(
   roles,
   employees,
   geoLocations,
-  businessSections,
 ) {
   const columns = [
     ["position_acc_id", "ACC ID"],
@@ -46,7 +45,6 @@ function buildTable(
   ];
   if (template === "internal") {
     columns.splice(4, 0, ["empower_user_id", "Empower User ID"]);
-    columns.splice(4, 0, ["business_section", "Business Section"]);
   }
 
   const roleNames = new Map(roles.map((role) => [role.id, role.role_name]));
@@ -56,9 +54,6 @@ function buildTable(
   const geoNames = new Map(
     geoLocations.map((location) => [location.id, location.geo_name]),
   );
-  const sectionNames = new Map(
-    businessSections.map((section) => [section.id, section.section_name]),
-  );
   const employeeIds = new Map(
     employees.map((employee) => [employee.id, employee.empower_user_id]),
   );
@@ -66,8 +61,6 @@ function buildTable(
     ...line,
     role: roleNames.get(line.role_id) || "—",
     geo: geoNames.get(line.geo_location_id) || "—",
-    business_section:
-      sectionNames.get(line.business_section_id) || "TBD",
     empower_user_id: line.employee_id
       ? employeeIds.get(line.employee_id) || "TBD"
       : "TBD",
@@ -113,7 +106,6 @@ export default function EmailPreview({
   roles,
   employees,
   geoLocations,
-  businessSections,
 }) {
   const [template, setTemplate] = useState("ail");
   const [message, setMessage] = useState("");
@@ -127,9 +119,8 @@ export default function EmailPreview({
         roles,
         employees,
         geoLocations,
-        businessSections,
       ),
-    [template, quote, lines, roles, employees, geoLocations, businessSections],
+    [template, quote, lines, roles, employees, geoLocations],
   );
   const total = lines.reduce(
     (sum, line) => sum + Number(line.billing_amount || 0),
